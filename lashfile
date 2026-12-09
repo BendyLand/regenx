@@ -1,6 +1,9 @@
 build:
     odin build .
 
+release:
+    odin build . -o:speed
+
 run:
     odin run .
 

@@ -1,6 +1,35 @@
 package regenx
 
+import "core:strings"
+
 MAX_GROUPS :: 16
+
+@(private = "file")
+MAX_VM_DEPTH :: 6
+
+@(private = "file")
+INLINE_PCS :: 512
+
+@(private = "file")
+INLINE_STACK :: 4096
+
+@(private = "file")
+Fast_Thread :: struct {
+	pc: u32,
+	sp: int,
+}
+
+@(private = "file")
+Fast_Frame :: struct {
+	gen:       u32,
+	split_gen: [INLINE_PCS]u32,
+	split_sp:  [INLINE_PCS]int,
+	stack:     [INLINE_STACK]Fast_Thread,
+}
+
+@(private = "file")
+@(thread_local)
+tls_frames: [MAX_VM_DEPTH]Fast_Frame
 
 Thread :: struct {
 	pc:    u32,
@@ -20,34 +49,271 @@ vm_match :: proc(
 	if len(prog.code) == 0 || search_from > len(input) {
 		return false
 	}
-	must_start_at_zero := anchored
-	if len(prog.code) >= 2 &&
-	   prog.code[1].op == .Anchor &&
-	   Anchor_Kind(prog.code[1].arg1) == .Start {
-		must_start_at_zero = true
-	}
+	must_start_at_zero := anchored || prog.must_start_at_zero
 	if must_start_at_zero && search_from > 0 {
 		return false
 	}
+
+	// Fast mandatory literal substring rejection (e.g. " :: proc" in `\w+(?= :: proc)`)
+	if len(prog.req_lit) >= 2 && strings.index(input, prog.req_lit) < 0 {
+		return false
+	}
+
+	need_subgroups := captures != nil && len(captures) > 2 && prog.num_groups > 0
 	max_start := must_start_at_zero ? search_from : len(input)
-	for start_sp := search_from; start_sp <= max_start; start_sp += 1 {
-		init_saves: [MAX_GROUPS * 2]int
-		for &s in init_saves {
-			s = -1
+	has_prefix_lit := len(prog.prefix_lit) >= 2
+	first_b := prog.first_byte
+	has_fbm := prog.has_first_bitmap
+	fbm := prog.first_bitmap
+
+	start_sp := search_from
+	for start_sp <= max_start {
+		// Advance `start_sp` directly to next viable start byte/prefix
+		if has_prefix_lit {
+			if must_start_at_zero {
+				if !strings.has_prefix(input[start_sp:], prog.prefix_lit) {
+					return false
+				}
+			} else {
+				rel := strings.index(input[start_sp:], prog.prefix_lit)
+				if rel < 0 {
+					return false
+				}
+				start_sp += rel
+			}
+		} else if first_b >= 0 {
+			if must_start_at_zero {
+				if start_sp >= len(input) || input[start_sp] != u8(first_b) {
+					return false
+				}
+			} else {
+				rel := strings.index_byte(input[start_sp:], u8(first_b))
+				if rel < 0 {
+					return false
+				}
+				start_sp += rel
+			}
+		} else if has_fbm {
+			if must_start_at_zero {
+				if start_sp >= len(input) || !bitmap_has(fbm, input[start_sp]) {
+					return false
+				}
+			} else {
+				for start_sp < len(input) && !bitmap_has(fbm, input[start_sp]) {
+					start_sp += 1
+				}
+				if start_sp >= len(input) {
+					return false
+				}
+			}
 		}
-		if matched, final_saves := vm_exec(prog, input, 0, start_sp, init_saves); matched {
-			if captures != nil {
+
+		if !need_subgroups {
+			if matched, end_sp := vm_exec_fast(prog, input, 0, start_sp, 0); matched {
+				if captures != nil {
+					if len(captures) >= 1 do captures[0] = start_sp
+					if len(captures) >= 2 do captures[1] = end_sp
+					for i := 2; i < len(captures); i += 1 {
+						captures[i] = -1
+					}
+				}
+				return true
+			}
+		} else {
+			init_saves: [MAX_GROUPS * 2]int
+			for &s in init_saves {
+				s = -1
+			}
+			if matched, final_saves := vm_exec_saves(prog, input, 0, start_sp, init_saves); matched {
 				n := min(len(captures), len(final_saves))
 				copy(captures[:n], final_saves[:n])
+				return true
 			}
-			return true
 		}
+
+		start_sp += 1
 	}
 	return false
 }
 
+// Zero-allocation fast path when subgroup captures (groups 1..N) are not requested.
 @(private = "file")
-vm_exec :: proc(
+vm_exec_fast :: proc(
+	prog: Program,
+	input: string,
+	start_pc: u32,
+	start_sp: int,
+	depth: int,
+) -> (
+	bool,
+	int,
+) #no_bounds_check {
+	code := prog.code
+	bitmaps := prog.bitmaps
+	in_len := len(input)
+
+	if depth < MAX_VM_DEPTH && len(code) <= INLINE_PCS {
+		frame := &tls_frames[depth]
+		frame.gen += 1
+		if frame.gen == 0 {
+			frame.split_gen = {}
+			frame.gen = 1
+		}
+		gen := frame.gen
+
+		stack_len := 0
+		var_overflow: [dynamic]Fast_Thread
+		has_overflow := false
+
+		pc := start_pc
+		sp := start_sp
+
+		for {
+			inst := code[pc]
+			switch inst.op {
+			case .Char:
+				if sp < in_len && input[sp] == u8(inst.arg1) {
+					sp += 1
+					pc += 1
+					continue
+				}
+			case .Bitmap:
+				if sp < in_len && bitmap_has(bitmaps[inst.arg1], input[sp]) {
+					sp += 1
+					pc += 1
+					continue
+				}
+			case .Split:
+				if frame.split_gen[pc] == gen && frame.split_sp[pc] == sp {
+					// Zero-width loop guard -> fall through to backtrack
+				} else {
+					frame.split_gen[pc] = gen
+					frame.split_sp[pc] = sp
+					if stack_len < INLINE_STACK {
+						frame.stack[stack_len] = Fast_Thread{pc = inst.arg2, sp = sp}
+						stack_len += 1
+					} else {
+						if !has_overflow {
+							var_overflow = make([dynamic]Fast_Thread, 0, 256, context.temp_allocator)
+							has_overflow = true
+						}
+						append(&var_overflow, Fast_Thread{pc = inst.arg2, sp = sp})
+					}
+					pc = inst.arg1
+					continue
+				}
+			case .Jmp:
+				pc = inst.arg1
+				continue
+			case .Save:
+				pc += 1
+				continue
+			case .Anchor:
+				if check_anchor(Anchor_Kind(inst.arg1), input, sp) {
+					pc += 1
+					continue
+				}
+			case .Lookaround:
+				sub_ok := false
+				if inst.behind {
+					if sp >= int(inst.width) {
+						sub_ok, _ = vm_exec_fast(prog, input, inst.arg1, sp - int(inst.width), depth + 1)
+					}
+				} else {
+					sub_ok, _ = vm_exec_fast(prog, input, inst.arg1, sp, depth + 1)
+				}
+				if sub_ok == inst.positive {
+					pc = inst.arg2
+					continue
+				}
+			case .Match:
+				return true, sp
+			}
+
+			if has_overflow && len(var_overflow) > 0 {
+				top := pop(&var_overflow)
+				pc = top.pc
+				sp = top.sp
+				continue
+			}
+			if stack_len == 0 {
+				return false, sp
+			}
+			stack_len -= 1
+			top := frame.stack[stack_len]
+			pc = top.pc
+			sp = top.sp
+		}
+	}
+
+	// Fallback for unusually large programs (>512 instructions) or deep nested lookarounds (>6)
+	stack := make([dynamic]Fast_Thread, context.temp_allocator)
+	last_split_sp := make([]int, len(code), context.temp_allocator)
+	for &v in last_split_sp {
+		v = -1
+	}
+	pc := start_pc
+	sp := start_sp
+	for {
+		inst := code[pc]
+		switch inst.op {
+		case .Char:
+			if sp < in_len && input[sp] == u8(inst.arg1) {
+				sp += 1
+				pc += 1
+				continue
+			}
+		case .Bitmap:
+			if sp < in_len && bitmap_has(bitmaps[inst.arg1], input[sp]) {
+				sp += 1
+				pc += 1
+				continue
+			}
+		case .Split:
+			if last_split_sp[pc] != sp {
+				last_split_sp[pc] = sp
+				append(&stack, Fast_Thread{pc = inst.arg2, sp = sp})
+				pc = inst.arg1
+				continue
+			}
+		case .Jmp:
+			pc = inst.arg1
+			continue
+		case .Save:
+			pc += 1
+			continue
+		case .Anchor:
+			if check_anchor(Anchor_Kind(inst.arg1), input, sp) {
+				pc += 1
+				continue
+			}
+		case .Lookaround:
+			sub_ok := false
+			if inst.behind {
+				if sp >= int(inst.width) {
+					sub_ok, _ = vm_exec_fast(prog, input, inst.arg1, sp - int(inst.width), depth + 1)
+				}
+			} else {
+				sub_ok, _ = vm_exec_fast(prog, input, inst.arg1, sp, depth + 1)
+			}
+			if sub_ok == inst.positive {
+				pc = inst.arg2
+				continue
+			}
+		case .Match:
+			return true, sp
+		}
+		if len(stack) == 0 {
+			return false, sp
+		}
+		top := pop(&stack)
+		pc = top.pc
+		sp = top.sp
+	}
+}
+
+@(private = "file")
+vm_exec_saves :: proc(
 	prog: Program,
 	input: string,
 	start_pc: u32,
@@ -58,7 +324,6 @@ vm_exec :: proc(
 	[MAX_GROUPS * 2]int,
 ) {
 	stack := make([dynamic]Thread, context.temp_allocator)
-	// Zero-width loop guard: records the last `sp` seen at each `Split` PC
 	last_split_sp := make([]int, len(prog.code), context.temp_allocator)
 	for &v in last_split_sp {
 		v = -1
@@ -82,7 +347,6 @@ vm_exec :: proc(
 				continue
 			}
 		case .Split:
-			// Guard against infinite zero-width loops like (a*)*
 			if last_split_sp[pc] == sp {
 				// Fall through to backtrack
 			} else {
@@ -109,10 +373,10 @@ vm_exec :: proc(
 			sub_ok := false
 			if inst.behind {
 				if sp >= int(inst.width) {
-					sub_ok, _ = vm_exec(prog, input, inst.arg1, sp - int(inst.width), saves)
+					sub_ok, _ = vm_exec_fast(prog, input, inst.arg1, sp - int(inst.width), 1)
 				}
 			} else {
-				sub_ok, _ = vm_exec(prog, input, inst.arg1, sp, saves)
+				sub_ok, _ = vm_exec_fast(prog, input, inst.arg1, sp, 1)
 			}
 			if sub_ok == inst.positive {
 				pc = inst.arg2
@@ -121,7 +385,6 @@ vm_exec :: proc(
 		case .Match:
 			return true, saves
 		}
-		// Current branch failed -> pop next backtrack state
 		if len(stack) == 0 {
 			return false, saves
 		}

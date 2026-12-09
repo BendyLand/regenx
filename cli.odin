@@ -138,7 +138,7 @@ Line_Prefix :: struct {
 }
 
 @(private = "file")
-print_line_prefix :: proc(p: Line_Prefix) {
+write_line_prefix :: proc(b: ^strings.Builder, p: Line_Prefix) {
 	ANSI_MAGENTA :: "\x1b[35m"
 	ANSI_GREEN :: "\x1b[32m"
 	ANSI_CYAN :: "\x1b[36m"
@@ -146,17 +146,35 @@ print_line_prefix :: proc(p: Line_Prefix) {
 
 	if p.show_filename {
 		if p.use_color {
-			fmt.printf("%s%s%s:%s", ANSI_MAGENTA, p.filename, ANSI_CYAN, ANSI_RESET)
+			strings.write_string(b, ANSI_MAGENTA)
+			strings.write_string(b, p.filename)
+			strings.write_string(b, ANSI_CYAN)
+			strings.write_byte(b, ':')
+			strings.write_string(b, ANSI_RESET)
 		} else {
-			fmt.printf("%s:", p.filename)
+			strings.write_string(b, p.filename)
+			strings.write_byte(b, ':')
 		}
 	}
 	if p.show_line_num {
 		if p.use_color {
-			fmt.printf("%s%d%s:%s", ANSI_GREEN, p.line_num, ANSI_CYAN, ANSI_RESET)
+			strings.write_string(b, ANSI_GREEN)
+			strings.write_int(b, p.line_num)
+			strings.write_string(b, ANSI_CYAN)
+			strings.write_byte(b, ':')
+			strings.write_string(b, ANSI_RESET)
 		} else {
-			fmt.printf("%d:", p.line_num)
+			strings.write_int(b, p.line_num)
+			strings.write_byte(b, ':')
 		}
+	}
+}
+
+@(private = "file")
+flush_out_builder :: proc(b: ^strings.Builder) {
+	if len(b.buf) > 0 {
+		os.write_string(os.stdout, strings.to_string(b^))
+		strings.builder_reset(b)
 	}
 }
 
@@ -169,22 +187,26 @@ search_buffer :: proc(
 	show_filename: bool,
 	use_color: bool,
 ) -> int {
+	out_buf := strings.builder_make_len_cap(0, 65536, context.allocator)
+	defer strings.builder_destroy(&out_buf)
+
 	match_count := 0
-	line_num := 0
-	it := string(data)
-	for line in strings.split_lines_iterator(&it) {
-		line_num += 1
-		caps: [2]int
-		matched := vm_match(prog, line, captures = caps[:], search_from = 0)
-		if opts.invert_match {
-			matched = !matched
-		}
-		if !matched {
-			continue
-		}
-		match_count += 1
+	text := string(data)
+	need_caps := !opts.count_only && !opts.invert_match && (use_color || opts.only_match)
+
+	emit_matched_line :: proc(
+		out_buf: ^strings.Builder,
+		prog: Program,
+		line: string,
+		line_num: int,
+		caps: [2]int,
+		opts: Options,
+		filename: string,
+		show_filename: bool,
+		use_color: bool,
+	) {
 		if opts.count_only {
-			continue
+			return
 		}
 		prefix := Line_Prefix {
 			filename      = filename,
@@ -195,37 +217,147 @@ search_buffer :: proc(
 		}
 		if opts.invert_match || !use_color {
 			if opts.only_match && !opts.invert_match {
-				print_only_matches(prog, line, caps, prefix)
+				write_only_matches(out_buf, prog, line, caps, prefix)
 			} else {
-				print_line_prefix(prefix)
-				fmt.println(line)
+				write_line_prefix(out_buf, prefix)
+				strings.write_string(out_buf, line)
+				strings.write_byte(out_buf, '\n')
 			}
 		} else {
-			print_highlighted_line(prog, line, caps, opts.only_match, prefix)
+			write_highlighted_line(out_buf, prog, line, caps, opts.only_match, prefix)
+		}
+		if len(out_buf.buf) >= 65536 {
+			flush_out_builder(out_buf)
+		}
+	}
+
+	needle := len(prog.req_lit) >= len(prog.prefix_lit) ? prog.req_lit : prog.prefix_lit
+	can_jump_lines :=
+		!opts.invert_match &&
+		len(needle) >= 2 &&
+		strings.index_byte(needle, '\n') < 0 &&
+		strings.index_byte(needle, '\r') < 0
+
+	if can_jump_lines {
+		cursor := 0
+		cur_line_num := 1
+		counted_up_to := 0
+		for cursor <= len(text) {
+			rel := strings.index(text[cursor:], needle)
+			if rel < 0 {
+				break
+			}
+			hit := cursor + rel
+			line_start := hit
+			for line_start > 0 && text[line_start - 1] != '\n' {
+				line_start -= 1
+			}
+			raw_end := hit + len(needle)
+			if nl := strings.index_byte(text[raw_end:], '\n'); nl >= 0 {
+				raw_end += nl
+			} else {
+				raw_end = len(text)
+			}
+			line_end := raw_end
+			if line_end > line_start && text[line_end - 1] == '\r' {
+				line_end -= 1
+			}
+			line := text[line_start:line_end]
+
+			if opts.line_numbers {
+				for i := counted_up_to; i < line_start; i += 1 {
+					if text[i] == '\n' {
+						cur_line_num += 1
+					}
+				}
+				counted_up_to = line_start
+			}
+
+			caps: [2]int
+			matched :=
+				need_caps ? vm_match(prog, line, captures = caps[:], search_from = 0) : vm_match(prog, line, captures = nil, search_from = 0)
+			if matched {
+				match_count += 1
+				emit_matched_line(
+					&out_buf,
+					prog,
+					line,
+					cur_line_num,
+					caps,
+					opts,
+					filename,
+					show_filename,
+					use_color,
+				)
+			}
+			cursor = raw_end + 1
+		}
+	} else {
+		line_num := 0
+		it := text
+		for line in strings.split_lines_iterator(&it) {
+			line_num += 1
+			caps: [2]int
+			matched :=
+				need_caps ? vm_match(prog, line, captures = caps[:], search_from = 0) : vm_match(prog, line, captures = nil, search_from = 0)
+			if opts.invert_match {
+				matched = !matched
+			}
+			if !matched {
+				continue
+			}
+			match_count += 1
+			emit_matched_line(
+				&out_buf,
+				prog,
+				line,
+				line_num,
+				caps,
+				opts,
+				filename,
+				show_filename,
+				use_color,
+			)
 		}
 	}
 	if opts.count_only {
 		if show_filename {
 			if match_count > 0 {
 				if use_color {
-					fmt.printf("\x1b[35m%s\x1b[36m:\x1b[0m%d\n", filename, match_count)
+					strings.write_string(&out_buf, "\x1b[35m")
+					strings.write_string(&out_buf, filename)
+					strings.write_string(&out_buf, "\x1b[36m:\x1b[0m")
+					strings.write_int(&out_buf, match_count)
+					strings.write_byte(&out_buf, '\n')
 				} else {
-					fmt.printf("%s:%d\n", filename, match_count)
+					strings.write_string(&out_buf, filename)
+					strings.write_byte(&out_buf, ':')
+					strings.write_int(&out_buf, match_count)
+					strings.write_byte(&out_buf, '\n')
 				}
 			}
 		} else {
-			fmt.println(match_count)
+			strings.write_int(&out_buf, match_count)
+			strings.write_byte(&out_buf, '\n')
 		}
 	}
+	flush_out_builder(&out_buf)
 	return match_count
 }
 
 @(private = "file")
-print_only_matches :: proc(prog: Program, line: string, first_caps: [2]int, prefix: Line_Prefix) {
+write_only_matches :: proc(
+	b: ^strings.Builder,
+	prog: Program,
+	line: string,
+	first_caps: [2]int,
+	prefix: Line_Prefix,
+) {
 	caps := first_caps
 	for {
-		print_line_prefix(prefix)
-		fmt.println(line[caps[0]:caps[1]])
+		write_line_prefix(b, prefix)
+		strings.write_string(b, line[caps[0]:caps[1]])
+		strings.write_byte(b, '\n')
 		next_pos := max(caps[1], caps[0] + 1)
 		if next_pos > len(line) ||
 		   !vm_match(prog, line, captures = caps[:], search_from = next_pos) {
@@ -235,7 +367,8 @@ print_only_matches :: proc(prog: Program, line: string, first_caps: [2]int, pref
 }
 
 @(private = "file")
-print_highlighted_line :: proc(
+write_highlighted_line :: proc(
+	b: ^strings.Builder,
 	prog: Program,
 	line: string,
 	first_caps: [2]int,
@@ -249,17 +382,22 @@ print_highlighted_line :: proc(
 	printed_up_to := 0
 
 	if !only_match {
-		print_line_prefix(prefix)
+		write_line_prefix(b, prefix)
 	}
 
 	for {
 		start, end := caps[0], caps[1]
 		if only_match {
-			print_line_prefix(prefix)
-			fmt.printf("%s%s%s\n", ANSI_RED, line[start:end], ANSI_RESET)
+			write_line_prefix(b, prefix)
+			strings.write_string(b, ANSI_RED)
+			strings.write_string(b, line[start:end])
+			strings.write_string(b, ANSI_RESET)
+			strings.write_byte(b, '\n')
 		} else {
-			fmt.print(line[printed_up_to:start])
-			fmt.printf("%s%s%s", ANSI_RED, line[start:end], ANSI_RESET)
+			strings.write_string(b, line[printed_up_to:start])
+			strings.write_string(b, ANSI_RED)
+			strings.write_string(b, line[start:end])
+			strings.write_string(b, ANSI_RESET)
 			printed_up_to = end
 		}
 
@@ -270,7 +408,8 @@ print_highlighted_line :: proc(
 		}
 	}
 	if !only_match {
-		fmt.println(line[printed_up_to:])
+		strings.write_string(b, line[printed_up_to:])
+		strings.write_byte(b, '\n')
 	}
 }
 
