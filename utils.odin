@@ -15,6 +15,7 @@ Search Flags:
   -n, --line-number      Prefix output lines with line numbers
   -c, --count            Print only a count of matching lines
   -o, --only-matching    Print only the matched parts of a line
+  -j, --threads <num>    Number of search worker threads (default: auto)
       --no-recursive     Do not descend into nested directories
       --no-color         Disable ANSI color highlighting
 

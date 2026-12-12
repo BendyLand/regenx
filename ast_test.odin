@@ -2,6 +2,7 @@ package regenx
 
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:testing"
 
 @(test)
@@ -321,4 +322,132 @@ test_prefilter_and_search :: proc(t: ^testing.T) {
 	testing.expect(t, vm_match(prog_pre, "status=50abc then status=504", captures = caps2[:]))
 	testing.expect_value(t, caps2[0], 18)
 	testing.expect_value(t, caps2[1], 28)
+
+	// Post-prefix fixed-offset guard with multiple false starts on the same line
+	ast_lat, err_lat := parse(`latency=\d{4}ms`, false, alloc)
+	testing.expect_value(t, err_lat, Parse_Error.None)
+	prog_lat := compile(ast_lat, alloc)
+	testing.expect(t, prog_lat.num_prefix_guards > 0)
+	testing.expect(t, !vm_match(prog_lat, "latency=5ms latency=42ms latency=999ms"))
+	testing.expect(t, vm_match(prog_lat, "latency=5ms latency=1240ms latency=9ms", captures = caps2[:]))
+	testing.expect_value(t, caps2[0], 12)
+	testing.expect_value(t, caps2[1], 26)
+
+	// Case-insensitive literal prefilter & non-alpha safety (e.g. '5' must not match 0x15)
+	ast_ci, err_ci := parse(`error_502`, true, alloc)
+	testing.expect_value(t, err_ci, Parse_Error.None)
+	prog_ci := compile(ast_ci, alloc, ignore_case = true)
+	testing.expect(t, prog_ci.is_literal && prog_ci.prefix_ci)
+	testing.expect(t, vm_match(prog_ci, "prefix ErRoR_502 suffix", captures = caps2[:]))
+	testing.expect_value(t, caps2[0], 7)
+	testing.expect_value(t, caps2[1], 16)
+	testing.expect(t, !vm_match(prog_ci, "prefix ErRoR_\x1502 suffix"))
+
+	// Dual mandatory literal selectivity (`ERROR` prefix + `latency=` lookahead)
+	ast_dual, err_dual := parse(`ERROR.*(?=latency=)`, false, alloc)
+	testing.expect_value(t, err_dual, Parse_Error.None)
+	prog_dual := compile(ast_dual, alloc)
+	testing.expect_value(t, prog_dual.prefix_lit, "ERROR")
+	testing.expect_value(t, prog_dual.req_lit, "latency=")
+	testing.expect(t, prog_dual.jump_is_prefix)
+	testing.expect(t, !vm_match(prog_dual, "INFO status=200 latency=12ms"))
+	testing.expect(t, !vm_match(prog_dual, "ERROR without metric"))
+	testing.expect(t, vm_match(prog_dual, "ERROR status=502 latency=900ms"))
+}
+
+@(test)
+test_simd_scanners_and_concurrency :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	alloc := context.temp_allocator
+
+	// 1. Thread flag parsing (-j / --threads)
+	opts_j1 := parse_args([]string{"-j", "4", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_j1.err, Arg_Error.None)
+	testing.expect_value(t, opts_j1.threads, 4)
+
+	opts_j2 := parse_args([]string{"-j8", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_j2.err, Arg_Error.None)
+	testing.expect_value(t, opts_j2.threads, 8)
+
+	opts_j3 := parse_args([]string{"--threads=12", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_j3.err, Arg_Error.None)
+	testing.expect_value(t, opts_j3.threads, 12)
+
+	opts_bad_j := parse_args([]string{"-j", "0", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_bad_j.err, Arg_Error.Missing_Value)
+
+	// 2. SIMD scanners across 16B / 64B chunk boundaries
+	pad := strings.repeat("abcdefghij012345", 9, alloc) // 144 bytes
+	hay := fmt.tprintf("%sNeEdLeMaN_42%s", pad, pad)
+	testing.expect_value(t, fast_index(hay, "NeEdLeMaN_42"), len(pad))
+	testing.expect_value(t, fast_index_ci(hay, "needleman_42"), len(pad))
+	testing.expect_value(t, fast_index_ci(hay, "needleman"), len(pad))
+	testing.expect_value(t, fast_index_byte2(hay, 'N', 'Z'), len(pad))
+
+	nl_blob := strings.repeat("lineA\nlineB\n\nlineC\n", 37, alloc) // 37 * 4 = 148 newlines
+	testing.expect_value(t, fast_count_newlines(transmute([]u8)nl_blob), 148)
+
+	// 3. Parallel directory collection & multi-threaded chunk/file search parity
+	tmp_dir, dir_err := os.make_directory_temp("", "regenx_par_test_*", alloc)
+	testing.expect_value(t, dir_err, nil)
+	defer _ = os.remove_all(tmp_dir)
+
+	for d in 0 ..< 4 {
+		sub := fmt.tprintf("%s/dir_%d", tmp_dir, d)
+		testing.expect_value(t, os.make_directory_all(sub), nil)
+		for f in 0 ..< 5 {
+			fp := fmt.tprintf("%s/file_%d.log", sub, f)
+			content := fmt.tprintf("ok=1\nWARN id=%d_%d status=503\nok=2\n", d, f)
+			testing.expect_value(t, os.write_entire_file(fp, content), nil)
+		}
+	}
+
+	seq_files := make([dynamic]string, alloc)
+	par_files := make([dynamic]string, alloc)
+	testing.expect_value(t, collect_dir_files(tmp_dir, true, &seq_files, alloc), nil)
+	testing.expect_value(t, collect_dir_files_parallel(tmp_dir, true, 4, &par_files, alloc), nil)
+	testing.expect_value(t, len(seq_files), 20)
+	testing.expect_value(t, len(par_files), 20)
+	for i in 0 ..< min(len(seq_files), len(par_files)) {
+		testing.expect_value(t, par_files[i], seq_files[i])
+	}
+
+	// Build a >350KB multi-chunk buffer and verify parallel chunk search matches single-thread count
+	sb := strings.builder_make_len_cap(0, 400 * 1024, alloc)
+	expected_hits := 0
+	for i in 0 ..< 6000 {
+		if i % 97 == 0 {
+			fmt.sbprintf(&sb, "2026-12-12 ERROR job=%d status=502 latency=1500ms\n", i)
+			expected_hits += 1
+		} else {
+			fmt.sbprintf(&sb, "2026-12-12 INFO  job=%d status=200 latency=12ms\n", i)
+		}
+	}
+	big_data := sb.buf[:]
+	ast_big, err_big := parse(`status=5\d\d`, false, alloc)
+	testing.expect_value(t, err_big, Parse_Error.None)
+	prog_big := compile(ast_big, alloc)
+
+	count_opts := Options{mode = .Search, count_only = true, line_numbers = true}
+	// Redirect stdout counts are printed by search_buffer_auto when count_only, so test via non-printing show_filename=true with 0-match or check return value directly!
+	// Even better: test `search_directory_files` / `search_buffer_auto` with redirected temp file or verify match count!
+	dev_null, dn_err := os.open("/dev/null", {.Write})
+	if dn_err == nil {
+		orig_stdout := os.stdout
+		os.stdout = dev_null
+		got_1t := search_buffer_auto(prog_big, big_data, count_opts, "big.log", false, false, 1)
+		got_8t := search_buffer_auto(prog_big, big_data, count_opts, "big.log", false, false, 8)
+		line_opts := Options{mode = .Search, line_numbers = true}
+		got_lines_8t := search_buffer_auto(prog_big, big_data, line_opts, "big.log", false, false, 8)
+		dir_1t := search_directory_files(prog_big, par_files[:], line_opts, false, 1)
+		dir_8t := search_directory_files(prog_big, par_files[:], line_opts, false, 8)
+		os.stdout = orig_stdout
+		os.close(dev_null)
+
+		testing.expect_value(t, got_1t, expected_hits)
+		testing.expect_value(t, got_8t, expected_hits)
+		testing.expect_value(t, got_lines_8t, expected_hits)
+		testing.expect_value(t, dir_1t, 20)
+		testing.expect_value(t, dir_8t, 20)
+	}
 }

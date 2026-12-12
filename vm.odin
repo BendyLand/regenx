@@ -37,6 +37,25 @@ Thread :: struct {
 	saves: [MAX_GROUPS * 2]int,
 }
 
+check_prefix_guards :: #force_inline proc "contextless" (prog: ^Program, text: string, hit: int) -> bool #no_bounds_check {
+	ng := int(prog.num_prefix_guards)
+	if ng == 0 {
+		return true
+	}
+	if hit + int(prog.max_guard_end) > len(text) {
+		return false
+	}
+	ptr := raw_data(text)
+	for i in 0 ..< ng {
+		g := prog.prefix_guards[i]
+		b := ptr[hit + int(g.offset)]
+		if (g.bm[b >> 6] & (u64(1) << (b & 63))) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Matches `prog` against `input`.
 // If `captures` is provided (len >= (prog.num_groups + 1) * 2), fills [start, end] byte offsets.
 vm_match :: proc(
@@ -45,6 +64,7 @@ vm_match :: proc(
 	anchored := false,
 	captures: []int = nil,
 	search_from := 0,
+	skip_req_check := false,
 ) -> bool {
 	if len(prog.code) == 0 || search_from > len(input) {
 		return false
@@ -54,28 +74,93 @@ vm_match :: proc(
 		return false
 	}
 
+	// Fast pure-literal bypass (zero bytecode VM dispatch)
+	if prog.is_literal {
+		lit := prog.prefix_lit
+		lit_len := len(lit)
+		if must_start_at_zero {
+			ok := prog.prefix_ci ? fast_has_prefix_ci(input[search_from:], lit) : strings.has_prefix(input[search_from:], lit)
+			if !ok {
+				return false
+			}
+			if captures != nil {
+				if len(captures) >= 1 do captures[0] = search_from
+				if len(captures) >= 2 do captures[1] = search_from + lit_len
+				for i := 2; i < len(captures); i += 1 {
+					captures[i] = -1
+				}
+			}
+			return true
+		}
+		rel :=
+			prog.prefix_ci ? fast_index_ci_anchored(input[search_from:], lit, int(prog.prefix_rare_off), int(prog.prefix_guard_off)) : fast_index_anchored(input[search_from:], lit, int(prog.prefix_rare_off), int(prog.prefix_guard_off))
+		if rel < 0 {
+			return false
+		}
+		pos := search_from + rel
+		if captures != nil {
+			if len(captures) >= 1 do captures[0] = pos
+			if len(captures) >= 2 do captures[1] = pos + lit_len
+			for i := 2; i < len(captures); i += 1 {
+				captures[i] = -1
+			}
+		}
+		return true
+	}
+
 	// Fast mandatory literal substring rejection (e.g. " :: proc" in `\w+(?= :: proc)`)
-	if len(prog.req_lit) >= 2 && strings.index(input, prog.req_lit) < 0 {
-		return false
+	if !skip_req_check && len(prog.req_lit) >= 1 {
+		found_req: int
+		if prog.req_ci {
+			found_req = fast_index_ci_anchored(input, prog.req_lit, int(prog.req_rare_off), int(prog.req_guard_off))
+		} else if len(prog.req_lit) == 1 {
+			found_req = fast_index_byte(input, prog.req_lit[0])
+		} else {
+			found_req = fast_index_anchored(input, prog.req_lit, int(prog.req_rare_off), int(prog.req_guard_off))
+		}
+		if found_req < 0 {
+			return false
+		}
 	}
 
 	need_subgroups := captures != nil && len(captures) > 2 && prog.num_groups > 0
 	max_start := must_start_at_zero ? search_from : len(input)
 	has_prefix_lit := len(prog.prefix_lit) >= 2
 	first_b := prog.first_byte
+	first_b2 := prog.first_byte2
 	has_fbm := prog.has_first_bitmap
 	fbm := prog.first_bitmap
+	p_copy := prog
 
 	start_sp := search_from
 	for start_sp <= max_start {
 		// Advance `start_sp` directly to next viable start byte/prefix
 		if has_prefix_lit {
 			if must_start_at_zero {
-				if !strings.has_prefix(input[start_sp:], prog.prefix_lit) {
+				ok :=
+					prog.prefix_ci ? fast_has_prefix_ci(input[start_sp:], prog.prefix_lit) : strings.has_prefix(input[start_sp:], prog.prefix_lit)
+				if !ok || !check_prefix_guards(&p_copy, input, start_sp) {
 					return false
 				}
 			} else {
-				rel := strings.index(input[start_sp:], prog.prefix_lit)
+				rel :=
+					prog.prefix_ci ? fast_index_ci_anchored(input[start_sp:], prog.prefix_lit, int(prog.prefix_rare_off), int(prog.prefix_guard_off)) : fast_index_anchored(input[start_sp:], prog.prefix_lit, int(prog.prefix_rare_off), int(prog.prefix_guard_off))
+				if rel < 0 {
+					return false
+				}
+				start_sp += rel
+				if !check_prefix_guards(&p_copy, input, start_sp) {
+					start_sp += 1
+					continue
+				}
+			}
+		} else if first_b >= 0 && first_b2 >= 0 {
+			if must_start_at_zero {
+				if start_sp >= len(input) || (input[start_sp] != u8(first_b) && input[start_sp] != u8(first_b2)) {
+					return false
+				}
+			} else {
+				rel := fast_index_byte2(input[start_sp:], u8(first_b), u8(first_b2))
 				if rel < 0 {
 					return false
 				}
@@ -87,7 +172,7 @@ vm_match :: proc(
 					return false
 				}
 			} else {
-				rel := strings.index_byte(input[start_sp:], u8(first_b))
+				rel := fast_index_byte(input[start_sp:], u8(first_b))
 				if rel < 0 {
 					return false
 				}

@@ -31,6 +31,7 @@ Options :: struct {
 	no_color:     bool,
 	no_recursive: bool,
 	unanchored:   bool,
+	threads:      int,
 	pos_examples: [dynamic]string,
 	neg_examples: [dynamic]string,
 	positional:   [dynamic]string,
@@ -86,6 +87,15 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 				opts.no_color = true
 			case "no-recursive", "no-recurse":
 				opts.no_recursive = true
+			case "threads":
+				if !has_eq {
+					i += 1
+					if i >= len(args) do return fail(&opts, .Missing_Value, "--threads requires a positive integer")
+					val = args[i]
+				}
+				n, ok := parse_positive_int(val)
+				if !ok do return fail(&opts, .Missing_Value, "--threads requires a positive integer")
+				opts.threads = n
 			case "unanchored":
 				opts.unanchored = true
 			case "pos":
@@ -126,6 +136,19 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 				opts.only_match = true
 			case 'u':
 				opts.unanchored = true
+			case 'j':
+				raw_val := ""
+				if j + 1 < len(arg) {
+					raw_val = arg[j + 1:]
+				} else {
+					i += 1
+					if i >= len(args) do return fail(&opts, .Missing_Value, "-j requires a positive integer")
+					raw_val = args[i]
+				}
+				n, ok := parse_positive_int(raw_val)
+				if !ok do return fail(&opts, .Missing_Value, "-j requires a positive integer")
+				opts.threads = n
+				j = len(arg)
 			case 'p':
 				if j + 1 < len(arg) {
 					append(&opts.pos_examples, arg[j + 1:])
@@ -162,6 +185,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 		opts.only_match ||
 		opts.no_color ||
 		opts.no_recursive ||
+		opts.threads > 0 ||
 		opts.unanchored ||
 		end_of_flags
 
@@ -205,4 +229,23 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 		opts.filename = opts.positional[1]
 	}
 	return opts
+}
+
+@(private = "file")
+parse_positive_int :: proc(s: string) -> (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	val := 0
+	for i in 0 ..< len(s) {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		val = val * 10 + int(b - '0')
+		if val > 1024 {
+			val = 1024
+		}
+	}
+	return val, val > 0
 }

@@ -8,6 +8,7 @@ A fast, zero-dependency regex search engine and **Programming-by-Example (PBE) r
 
 ## Features
 
+* **Concurrent & SIMD-Accelerated Search:** Multi-threaded directory traversal and deterministic parallel file/chunk search (`-j` / `--threads`), zero-copy `mmap` I/O, SIMD case-sensitive and case-insensitive substring prefiltering, and post-prefix bitmap guards.
 * **Custom Regex Engine & VM:** Hand-rolled recursive-descent parser, AST pretty-printer, 256-bit ASCII character class bitmaps, bytecode compiler, and backtracking VM with zero-width loop protection.
 * **Lookarounds & Capture Groups:** Supports positive/negative lookahead (`(?=...)`, `(?!...)`), fixed-width positive/negative lookbehind (`(?<=...)`, `(?<!...)`), capturing groups (`(...)`), non-capturing groups (`(?:...)`), and word boundaries (`\b`).
 * **Example-Driven Regex Synthesis:** Combines Needleman-Wunsch sequence alignment, beam search refinement, character class generalization, quantifier collapsing, and negative lookahead injection—ranked by Minimum Description Length (MDL) to avoid over-generalized patterns.
@@ -99,6 +100,7 @@ cat server.log | ./regenx -t -
 | `-n`, `--line-number` | Prefix output lines with 1-based line numbers |
 | `-c`, `--count` | Print only a count of matching lines |
 | `-o`, `--only-matching` | Print only the matched parts of each line |
+| `-j`, `--threads <num>` | Number of worker threads for search (default: auto-detect CPU cores) |
 | `--no-recursive` | Do not descend into nested directories when searching a directory |
 | `--no-color` | Disable ANSI color highlighting |
 | `-t`, `--tui`, `--synth` | Launch interactive TUI workbench |
@@ -148,7 +150,8 @@ cat server.log | ./regenx -t -
 ```text
 ├── main.odin        # Entry point and debug tracking allocator setup
 ├── argparse.odin    # CLI flag and positional argument parser
-├── cli.odin         # Search execution, highlighting, and headless synthesis runner
+├── cli.odin         # Concurrent file/chunk search, mmap I/O, highlighting, and headless synth
+├── simd_scan.odin   # SIMD substring, case-folded, byte-pair, and newline scanners
 ├── node.odin        # Regex AST node definitions
 ├── bitmap.odin      # 256-bit ASCII character set operations
 ├── parser.odin      # Recursive-descent regex parser & fixed-width lookbehind validator
