@@ -54,6 +54,9 @@ Search is **unanchored** (substring-based) by default and reads from a file, dir
 # Count matching lines (-c) case-insensitively (-i)
 ./regenx -ic "error" app.log
 
+# Print only the paths of matching files (-l)
+./regenx -l "parse_\w+" .
+
 # Search from stdin using '-'
 cat server.log | ./regenx "status=5\d\d" -
 ```
@@ -99,6 +102,7 @@ cat server.log | ./regenx -t -
 | `-v`, `--invert-match` | Select non-matching lines (search mode) |
 | `-n`, `--line-number` | Prefix output lines with 1-based line numbers |
 | `-c`, `--count` | Print only a count of matching lines |
+| `-l`, `--files-with-matches` | Print only the paths of files with matches |
 | `-o`, `--only-matching` | Print only the matched parts of each line |
 | `-j`, `--threads <num>` | Number of worker threads for search (default: auto-detect CPU cores) |
 | `--no-recursive` | Do not descend into nested directories when searching a directory |

@@ -451,3 +451,158 @@ test_simd_scanners_and_concurrency :: proc(t: ^testing.T) {
 		testing.expect_value(t, dir_8t, 20)
 	}
 }
+
+@(test)
+test_files_with_matches :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	alloc := context.temp_allocator
+
+	// 1. Flag parsing (-l, --files-with-matches, clustered, -c/-l last-wins precedence)
+	opts_l := parse_args([]string{"-l", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_l.err, Arg_Error.None)
+	testing.expect_value(t, opts_l.mode, Run_Mode.Search)
+	testing.expect_value(t, opts_l.files_with_matches, true)
+	testing.expect_value(t, opts_l.count_only, false)
+
+	opts_long := parse_args([]string{"--files-with-matches", "pat", "dir/"}, alloc)
+	testing.expect_value(t, opts_long.err, Arg_Error.None)
+	testing.expect_value(t, opts_long.files_with_matches, true)
+
+	opts_cl := parse_args([]string{"-cl", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_cl.files_with_matches, true)
+	testing.expect_value(t, opts_cl.count_only, false)
+
+	opts_lc := parse_args([]string{"-lc", "pat", "file.txt"}, alloc)
+	testing.expect_value(t, opts_lc.files_with_matches, false)
+	testing.expect_value(t, opts_lc.count_only, true)
+
+	opts_missing := parse_args([]string{"-l"}, alloc)
+	testing.expect_value(t, opts_missing.err, Arg_Error.Missing_Value)
+
+	// 2. Output verification across single buffer, stdin, color, invert, parallel chunks, and directories
+	tmp_dir, dir_err := os.make_directory_temp("", "regenx_l_test_*", alloc)
+	testing.expect_value(t, dir_err, nil)
+	defer _ = os.remove_all(tmp_dir)
+
+	cap_path := fmt.tprintf("%s/_stdout_capture.txt", tmp_dir)
+	capture_stdout :: proc(cap_path: string, alloc: type_of(context.temp_allocator), fn: proc(data: rawptr) -> int, data: rawptr) -> (int, string) {
+		f, ferr := os.open(cap_path, {.Write, .Create, .Trunc})
+		if ferr != nil {
+			return -1, ""
+		}
+		orig := os.stdout
+		os.stdout = f
+		rc := fn(data)
+		os.stdout = orig
+		os.close(f)
+		bytes, rerr := os.read_entire_file(cap_path, alloc)
+		if rerr != nil {
+			return rc, ""
+		}
+		return rc, string(bytes)
+	}
+
+	ast, perr := parse(`WARN_\d+`, false, alloc)
+	testing.expect_value(t, perr, Parse_Error.None)
+	prog := compile(ast, alloc)
+
+	ast_lit, lerr := parse(`WARN_1`, false, alloc)
+	testing.expect_value(t, lerr, Parse_Error.None)
+	prog_lit := compile(ast_lit, alloc)
+
+	sample := transmute([]byte)string("info\nWARN_1 first\nWARN_2 second\nWARN_1 repeat\n")
+	l_opts := Options{mode = .Search, files_with_matches = true, line_numbers = true, only_match = true}
+
+	Cap_Ctx :: struct {
+		prog:      Program,
+		data:      []byte,
+		files:     []string,
+		opts:      Options,
+		filename:  string,
+		use_color: bool,
+		threads:   int,
+		is_dir:    bool,
+	}
+
+	run_cap :: proc(raw: rawptr) -> int {
+		c := (^Cap_Ctx)(raw)
+		if c.is_dir {
+			return search_directory_files(c.prog, c.files, c.opts, c.use_color, c.threads)
+		}
+		return search_buffer_auto(c.prog, c.data, c.opts, c.filename, false, c.use_color, c.threads)
+	}
+
+	// Single file (regex VM path) - prints path once, no line numbers or matched text
+	ctx1 := Cap_Ctx{prog = prog, data = sample, opts = l_opts, filename = "app.log", threads = 1}
+	m1, out1 := capture_stdout(cap_path, alloc, run_cap, &ctx1)
+	testing.expect(t, m1 > 0)
+	testing.expect_value(t, out1, "app.log\n")
+
+	// Single file (pure literal fast path) + ANSI color
+	ctx_col := Cap_Ctx{prog = prog_lit, data = sample, opts = l_opts, filename = "app.log", use_color = true, threads = 1}
+	m_col, out_col := capture_stdout(cap_path, alloc, run_cap, &ctx_col)
+	testing.expect(t, m_col > 0)
+	testing.expect_value(t, out_col, "\x1b[35mapp.log\x1b[0m\n")
+
+	// Stdin ('-') prints <stdin>
+	ctx_in := Cap_Ctx{prog = prog, data = sample, opts = l_opts, filename = "-", threads = 1}
+	m_in, out_in := capture_stdout(cap_path, alloc, run_cap, &ctx_in)
+	testing.expect(t, m_in > 0)
+	testing.expect_value(t, out_in, "<stdin>\n")
+
+	// No match prints nothing and returns 0
+	no_sample := transmute([]byte)string("all good\nnothing here\n")
+	ctx_none := Cap_Ctx{prog = prog, data = no_sample, opts = l_opts, filename = "clean.log", threads = 1}
+	m_none, out_none := capture_stdout(cap_path, alloc, run_cap, &ctx_none)
+	testing.expect_value(t, m_none, 0)
+	testing.expect_value(t, out_none, "")
+
+	// Invert match (-lv) prints file path once when any non-matching line exists
+	inv_opts := Options{mode = .Search, files_with_matches = true, invert_match = true}
+	ctx_inv := Cap_Ctx{prog = prog, data = no_sample, opts = inv_opts, filename = "clean.log", threads = 1}
+	m_inv, out_inv := capture_stdout(cap_path, alloc, run_cap, &ctx_inv)
+	testing.expect(t, m_inv > 0)
+	testing.expect_value(t, out_inv, "clean.log\n")
+
+	// Multi-chunk (>350KB) parallel single-file search still prints path only once
+	sb := strings.builder_make_len_cap(0, 400 * 1024, alloc)
+	for i in 0 ..< 6000 {
+		if i % 113 == 0 {
+			fmt.sbprintf(&sb, "line %d WARN_999 alert\n", i)
+		} else {
+			fmt.sbprintf(&sb, "line %d INFO normal operation padding text\n", i)
+		}
+	}
+	ctx_big := Cap_Ctx{prog = prog, data = sb.buf[:], opts = l_opts, filename = "huge.log", threads = 8}
+	m_big, out_big := capture_stdout(cap_path, alloc, run_cap, &ctx_big)
+	testing.expect(t, m_big > 0)
+	testing.expect_value(t, out_big, "huge.log\n")
+
+	// Directory search (1-file, 1-thread, and 8-thread deterministic sorted output)
+	f_a := fmt.tprintf("%s/a_match.txt", tmp_dir)
+	f_b := fmt.tprintf("%s/b_miss.txt", tmp_dir)
+	f_c := fmt.tprintf("%s/c_match.txt", tmp_dir)
+	f_bin := fmt.tprintf("%s/d_bin.dat", tmp_dir)
+	testing.expect_value(t, os.write_entire_file(f_a, "first WARN_10\nsecond WARN_20\n"), nil)
+	testing.expect_value(t, os.write_entire_file(f_b, "clean line 1\nclean line 2\n"), nil)
+	testing.expect_value(t, os.write_entire_file(f_c, "tail WARN_30\n"), nil)
+	testing.expect_value(t, os.write_entire_file(f_bin, []byte{'W', 'A', 'R', 'N', '_', '1', 0, 1}), nil)
+
+	dir_files := []string{f_a, f_b, f_c, f_bin}
+	expected_dir_out := fmt.tprintf("%s\n%s\n", f_a, f_c)
+
+	ctx_d1 := Cap_Ctx{prog = prog, files = dir_files, opts = l_opts, threads = 1, is_dir = true}
+	md1, out_d1 := capture_stdout(cap_path, alloc, run_cap, &ctx_d1)
+	testing.expect_value(t, md1, 2)
+	testing.expect_value(t, out_d1, expected_dir_out)
+
+	ctx_d8 := Cap_Ctx{prog = prog, files = dir_files, opts = l_opts, threads = 8, is_dir = true}
+	md8, out_d8 := capture_stdout(cap_path, alloc, run_cap, &ctx_d8)
+	testing.expect_value(t, md8, 2)
+	testing.expect_value(t, out_d8, expected_dir_out)
+
+	ctx_single_dir := Cap_Ctx{prog = prog, files = dir_files[:1], opts = l_opts, threads = 4, is_dir = true}
+	mds, out_ds := capture_stdout(cap_path, alloc, run_cap, &ctx_single_dir)
+	testing.expect(t, mds > 0)
+	testing.expect_value(t, out_ds, fmt.tprintf("%s\n", f_a))
+}

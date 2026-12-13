@@ -579,7 +579,8 @@ dir_search_worker :: proc(t: ^thread.Thread) {
 	read_buf := make([dynamic]u8, 0, 65536, def_alloc)
 	defer delete(read_buf)
 
-	local_out := strings.builder_make_len_cap(0, 16384, def_alloc)
+	local_out_cap := (shared.opts.count_only || shared.opts.files_with_matches) ? 256 : 16384
+	local_out := strings.builder_make_len_cap(0, local_out_cap, def_alloc)
 	defer strings.builder_destroy(&local_out)
 
 	batch := len(shared.files) >= 256 ? 8 : 1
@@ -619,7 +620,9 @@ dir_search_worker :: proc(t: ^thread.Thread) {
 					&local_out,
 					false,
 				)
-				if shared.opts.count_only && matches > 0 {
+				if shared.opts.files_with_matches && matches > 0 {
+					write_file_match_line(&local_out, fpath, shared.use_color)
+				} else if shared.opts.count_only && matches > 0 {
 					write_count_line(&local_out, fpath, true, shared.use_color, matches)
 				}
 			}
@@ -710,7 +713,12 @@ search_directory_files :: proc(
 			if len(view.data) > 0 && !is_binary_data(view.data) {
 				m := search_chunk(prog, view.data, 1, opts, f, true, use_color, &out_buf, true)
 				total_matches += m
-				if opts.count_only && m > 0 {
+				if opts.files_with_matches && m > 0 {
+					write_file_match_line(&out_buf, f, use_color)
+					if len(out_buf.buf) >= 65536 {
+						flush_out_builder(&out_buf)
+					}
+				} else if opts.count_only && m > 0 {
 					write_count_line(&out_buf, f, true, use_color, m)
 					if len(out_buf.buf) >= 65536 {
 						flush_out_builder(&out_buf)
@@ -783,6 +791,7 @@ Chunk_Search_Shared :: struct {
 	show_filename:  bool,
 	use_color:      bool,
 	need_line_pass: bool,
+	found_match:    bool,
 	slots:          []Chunk_Worker_Slot,
 	barrier:        sync.Barrier,
 }
@@ -800,6 +809,10 @@ chunk_search_worker :: proc(t: ^thread.Thread) {
 		sync.barrier_wait(&shared.barrier)
 	}
 
+	if shared.opts.files_with_matches && sync.atomic_load_explicit(&shared.found_match, .Relaxed) {
+		return
+	}
+
 	base_line := 1
 	if shared.need_line_pass {
 		for i in 0 ..< w {
@@ -807,7 +820,7 @@ chunk_search_worker :: proc(t: ^thread.Thread) {
 		}
 	}
 
-	if !shared.opts.count_only {
+	if !shared.opts.count_only && !shared.opts.files_with_matches {
 		init_cap := clamp(len(slot.chunk) / 32, 4096, 262144)
 		slot.out_buf = strings.builder_make_len_cap(0, init_cap, runtime.default_allocator())
 	}
@@ -823,6 +836,9 @@ chunk_search_worker :: proc(t: ^thread.Thread) {
 		&slot.out_buf,
 		false,
 	)
+	if shared.opts.files_with_matches && slot.matches > 0 {
+		sync.atomic_store_explicit(&shared.found_match, true, .Relaxed)
+	}
 }
 
 search_buffer_auto :: proc(
@@ -876,7 +892,7 @@ search_buffer_auto :: proc(
 	slots := make([]Chunk_Worker_Slot, actual_workers, def_alloc)
 	defer {
 		for &s in slots {
-			if !opts.count_only {
+			if !opts.count_only && !opts.files_with_matches {
 				strings.builder_destroy(&s.out_buf)
 			}
 		}
@@ -886,7 +902,7 @@ search_buffer_auto :: proc(
 		slots[w].chunk = raw_chunks[w]
 	}
 
-	need_line_pass := opts.line_numbers && !opts.count_only
+	need_line_pass := opts.line_numbers && !opts.count_only && !opts.files_with_matches
 	shared := Chunk_Search_Shared {
 		prog           = prog,
 		opts           = opts,
@@ -925,7 +941,14 @@ search_buffer_auto :: proc(
 		total_matches += s.matches
 	}
 
-	if opts.count_only {
+	if opts.files_with_matches {
+		if total_matches > 0 {
+			out_buf := strings.builder_make_len_cap(0, 128, def_alloc)
+			defer strings.builder_destroy(&out_buf)
+			write_file_match_line(&out_buf, filename, use_color)
+			flush_out_builder(&out_buf)
+		}
+	} else if opts.count_only {
 		out_buf := strings.builder_make_len_cap(0, 128, def_alloc)
 		defer strings.builder_destroy(&out_buf)
 		write_count_line(&out_buf, filename, show_filename, use_color, total_matches)
@@ -981,6 +1004,23 @@ write_line_prefix :: proc(b: ^strings.Builder, p: Line_Prefix) {
 			strings.write_int(b, p.line_num)
 			strings.write_byte(b, ':')
 		}
+	}
+}
+
+@(private = "file")
+write_file_match_line :: proc(
+	out_buf: ^strings.Builder,
+	filename: string,
+	use_color: bool,
+) {
+	display := filename == "-" ? "<stdin>" : filename
+	if use_color {
+		strings.write_string(out_buf, "\x1b[35m")
+		strings.write_string(out_buf, display)
+		strings.write_string(out_buf, "\x1b[0m\n")
+	} else {
+		strings.write_string(out_buf, display)
+		strings.write_byte(out_buf, '\n')
 	}
 }
 
@@ -1041,11 +1081,19 @@ search_buffer :: proc(
 	show_filename: bool,
 	use_color: bool,
 ) -> int {
-	out_buf := strings.builder_make_len_cap(0, opts.count_only ? 128 : 65536, runtime.default_allocator())
+	out_buf := strings.builder_make_len_cap(
+		0,
+		(opts.count_only || opts.files_with_matches) ? 128 : 65536,
+		runtime.default_allocator(),
+	)
 	defer strings.builder_destroy(&out_buf)
 
 	match_count := search_chunk(prog, data, 1, opts, filename, show_filename, use_color, &out_buf, true)
-	if opts.count_only {
+	if opts.files_with_matches {
+		if match_count > 0 {
+			write_file_match_line(&out_buf, filename, use_color)
+		}
+	} else if opts.count_only {
 		write_count_line(&out_buf, filename, show_filename, use_color, match_count)
 	}
 	flush_out_builder(&out_buf)
@@ -1065,7 +1113,7 @@ emit_matched_line :: #force_inline proc(
 	use_color: bool,
 	auto_flush_stdout: bool,
 ) {
-	if opts.count_only {
+	if opts.count_only || opts.files_with_matches {
 		return
 	}
 	prefix := Line_Prefix {
@@ -1108,8 +1156,8 @@ search_chunk :: proc(
 	}
 	match_count := 0
 	text := string(data)
-	need_caps := !opts.count_only && !opts.invert_match && (use_color || opts.only_match)
-	need_line_nums := opts.line_numbers && !opts.count_only
+	need_caps := !opts.count_only && !opts.files_with_matches && !opts.invert_match && (use_color || opts.only_match)
+	need_line_nums := opts.line_numbers && !opts.count_only && !opts.files_with_matches
 
 	jump_is_prefix := prog.jump_is_prefix
 	needle := jump_is_prefix ? prog.prefix_lit : prog.req_lit
@@ -1172,6 +1220,9 @@ search_chunk :: proc(
 					counted_up_to = line_start
 				}
 				match_count += 1
+				if opts.files_with_matches {
+					return 1
+				}
 				if !opts.count_only {
 					caps := [2]int{hit - line_start, hit - line_start + len(needle)}
 					emit_matched_line(
@@ -1211,6 +1262,9 @@ search_chunk :: proc(
 					counted_up_to = line_start
 				}
 				match_count += 1
+				if opts.files_with_matches {
+					return 1
+				}
 				emit_matched_line(
 					out_buf,
 					prog,
@@ -1251,6 +1305,9 @@ search_chunk :: proc(
 				continue
 			}
 			match_count += 1
+			if opts.files_with_matches {
+				return 1
+			}
 			emit_matched_line(
 				out_buf,
 				prog,

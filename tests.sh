@@ -11,6 +11,7 @@ if [[ -f ./regenx ]]; then
     'cat vm.odin | ./regenx -c "case \." -'
     'printf "alpha\nfoo-bar\nbeta\n" | ./regenx -n "-" -'
     './regenx --no-recursive -c "package regenx" .'
+    './regenx --no-recursive -l "parse_args" .'
     './regenx -n -- "-> \(" parser.odin'
     './regenx "(?<=parse_\w+)proc" parser.odin'
     'echo "hello" | ./regenx'

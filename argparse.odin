@@ -25,9 +25,10 @@ Options :: struct {
 	filename:     string,
 	ignore_case:  bool,
 	invert_match: bool,
-	line_numbers: bool,
-	count_only:   bool,
-	only_match:   bool,
+	line_numbers:       bool,
+	count_only:         bool,
+	files_with_matches: bool,
+	only_match:         bool,
 	no_color:     bool,
 	no_recursive: bool,
 	unanchored:   bool,
@@ -81,6 +82,10 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 				opts.line_numbers = true
 			case "count":
 				opts.count_only = true
+				opts.files_with_matches = false
+			case "files-with-matches":
+				opts.files_with_matches = true
+				opts.count_only = false
 			case "only-matching":
 				opts.only_match = true
 			case "no-color":
@@ -132,6 +137,10 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 				opts.line_numbers = true
 			case 'c':
 				opts.count_only = true
+				opts.files_with_matches = false
+			case 'l':
+				opts.files_with_matches = true
+				opts.count_only = false
 			case 'o':
 				opts.only_match = true
 			case 'u':
@@ -182,6 +191,7 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (opts: Opt
 		opts.invert_match ||
 		opts.line_numbers ||
 		opts.count_only ||
+		opts.files_with_matches ||
 		opts.only_match ||
 		opts.no_color ||
 		opts.no_recursive ||
